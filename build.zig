@@ -398,6 +398,6 @@ fn link_platform(module: *std.Build.Module, target: std.Build.ResolvedTarget) vo
     }
 
     for (windows_libraries) |library| {
-        module.linkSystemLibrary(library, .{});
+        module.linkSystemLibrary(library, .{ .use_pkg_config = .no });
     }
 }

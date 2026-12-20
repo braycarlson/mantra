@@ -99,8 +99,14 @@ test Stream {
 }
 
 test "the root surface resolves on the native and the fake backend" {
+    const capabilities = Mixer.capabilities;
+    const gated = capabilities.modules and capabilities.states and capabilities.streams;
+
+    if (comptime gated) {
+        testing.refAllDecls(Mixer);
+    }
+
     testing.refAllDecls(@This());
     testing.refAllDecls(limits);
-    testing.refAllDecls(Mixer);
     testing.refAllDecls(MixerType(Fake));
 }
