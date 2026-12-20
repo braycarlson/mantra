@@ -3,9 +3,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const linux = std.os.linux;
-const posix = std.posix;
 
 pub const Fd = linux.fd_t;
+const SyscallReturn = usize;
 
 pub const Error = error{
     Failed,
@@ -26,8 +26,8 @@ comptime {
     assert(transfer_attempts_max > 0);
 }
 
-pub fn ok(raw: usize) bool {
-    return posix.errno(raw) == .SUCCESS;
+pub fn ok(raw: SyscallReturn) bool {
+    return linux.errno(raw) == .SUCCESS;
 }
 
 pub fn close(fd: Fd) void {
@@ -50,7 +50,7 @@ pub fn read(fd: Fd, buffer: []u8) Error!usize {
 
     while (retries < interrupt_retry_max) : (retries += 1) {
         const raw = linux.read(fd, buffer.ptr, buffer.len);
-        const status = posix.errno(raw);
+        const status = linux.errno(raw);
 
         if (status == .SUCCESS) {
             assert(raw <= buffer.len);
@@ -100,7 +100,7 @@ pub fn write(fd: Fd, bytes: []const u8) Error!usize {
 
     while (retries < interrupt_retry_max) : (retries += 1) {
         const raw = linux.write(fd, bytes.ptr, bytes.len);
-        const status = posix.errno(raw);
+        const status = linux.errno(raw);
 
         if (status == .SUCCESS) {
             assert(raw <= bytes.len);
@@ -117,6 +117,8 @@ pub fn write(fd: Fd, bytes: []const u8) Error!usize {
 }
 
 pub fn write_all(fd: Fd, bytes: []const u8) Error!void {
+    if (bytes.len > 0) assert(fd >= 0);
+
     if (bytes.len == 0) {
         return;
     }
@@ -141,6 +143,36 @@ pub fn write_all(fd: Fd, bytes: []const u8) Error!void {
     if (sent < bytes.len) {
         return Error.Failed;
     }
+}
+
+pub fn readable(fd: Fd, timeout_ms: i32) Error!bool {
+    assert(fd >= 0);
+    assert(timeout_ms >= -1);
+
+    var entries = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    var retries: u32 = 0;
+
+    while (retries < interrupt_retry_max) : (retries += 1) {
+        const raw = linux.poll(&entries, entries.len, timeout_ms);
+        const status = linux.errno(raw);
+
+        if (status == .SUCCESS) {
+            assert(raw <= entries.len);
+
+            if (raw == 0) return false;
+            if (entries[0].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0) {
+                return Error.Failed;
+            }
+
+            return entries[0].revents & linux.POLL.IN != 0;
+        }
+
+        if (status != .INTR) {
+            return Error.Failed;
+        }
+    }
+
+    return Error.Interrupted;
 }
 
 pub fn unix_socket() Error!Fd {
@@ -283,6 +315,21 @@ test "getenv rejects a prefix that is not a whole key" {
     const partial = environ.get("PAT");
 
     try testing.expect(partial == null);
+}
+
+test "a pipe with nothing written is not readable, and is once a byte arrives" {
+    var descriptors: [2]Fd = undefined;
+
+    try testing.expect(ok(linux.pipe2(&descriptors, .{ .CLOEXEC = true })));
+
+    defer close(descriptors[0]);
+    defer close(descriptors[1]);
+
+    try testing.expect(!try readable(descriptors[0], 0));
+
+    _ = try write(descriptors[1], "x");
+
+    try testing.expect(try readable(descriptors[0], 0));
 }
 
 test "writing nothing is inert" {

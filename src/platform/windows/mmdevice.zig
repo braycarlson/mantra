@@ -35,6 +35,7 @@ pub const DeviceStates = packed struct(u32) {
     reserved: u28 = 0,
 };
 
+pub const endpoint_scan_max: u32 = device_module.count_max * 4;
 pub const roles = [_]Role{ .console, .multimedia, .communications };
 pub const clsid_device_enumerator = com.guid("BCDE0395-E52F-467C-8E3D-C4579291692E");
 pub const clsid_policy_config = com.guid("294935CE-F637-4E7C-A41B-AB255460B862");
@@ -80,6 +81,8 @@ pub const IMMDeviceCollection = extern struct {
     }
 
     pub fn item(collection: *IMMDeviceCollection, index: u32) com.Error!*IMMDevice {
+        assert(index < endpoint_scan_max);
+
         var device: ?*IMMDevice = null;
 
         try com.check(collection.vtable.Item(collection, index, &device));

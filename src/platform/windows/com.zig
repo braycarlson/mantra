@@ -232,7 +232,7 @@ pub fn release(unknown: *IUnknown) void {
     _ = unknown.vtable.Release(unknown);
 }
 
-pub fn free(memory: ?*anyopaque) void {
+pub fn free(memory: *anyopaque) void {
     CoTaskMemFree(memory);
 }
 
@@ -253,8 +253,9 @@ pub fn failed(status: HRESULT) bool {
 }
 
 pub fn to_code(status: HRESULT) u32 {
-    const result: u32 = @bitCast(status);
-    return result;
+    assert(failed(status));
+
+    return @bitCast(status);
 }
 
 pub fn to_error(status: HRESULT) Error {

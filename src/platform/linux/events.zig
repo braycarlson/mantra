@@ -25,6 +25,8 @@ pub const client_name = "mantra-events";
 
 pub const subscription_mask: u32 = pulse.subscription_mask_sink |
     pulse.subscription_mask_source |
+    pulse.subscription_mask_sink_input |
+    pulse.subscription_mask_source_output |
     pulse.subscription_mask_server;
 
 comptime {
@@ -33,14 +35,12 @@ comptime {
 }
 
 pub fn init(events: *Events) void {
-    events.* = .{
-        .connection = pulse.Connection.init(),
-        .context = null,
-        .listener = null,
-        .mutex = .{},
-        .running = .init(false),
-        .thread = null,
-    };
+    events.connection.init();
+    events.context = null;
+    events.listener = null;
+    events.mutex = .{};
+    events.running = .init(false);
+    events.thread = null;
 
     assert(!events.connection.is_open());
     assert(!events.running.load(.seq_cst));
@@ -52,7 +52,7 @@ pub fn subscribe(events: *Events, handler: Listener, owner: *anyopaque) Error!vo
 
     assert(events.thread == null);
 
-    events.connection = pulse.Connection.init();
+    events.connection.init();
 
     try events.connection.open(client_name);
     errdefer events.connection.close();
@@ -124,6 +124,7 @@ pub fn to_event(facility: u32, change: u32) ?Device.Event {
     }
 
     switch (facility) {
+        pulse.facility_sink_input, pulse.facility_source_output => return .state_changed,
         pulse.facility_sink, pulse.facility_source => {},
         else => return null,
     }
@@ -138,15 +139,13 @@ pub fn to_event(facility: u32, change: u32) ?Device.Event {
 }
 
 pub fn to_direction(facility: u32) ?Direction {
-    if (facility == pulse.facility_sink) {
-        return .render;
-    }
+    const result: ?Direction = switch (facility) {
+        pulse.facility_sink, pulse.facility_sink_input => .render,
+        pulse.facility_source, pulse.facility_source_output => .capture,
+        else => null,
+    };
 
-    if (facility == pulse.facility_source) {
-        return .capture;
-    }
-
-    return null;
+    return result;
 }
 
 fn pump(events: *Events) void {
@@ -212,8 +211,28 @@ test "every change kind maps to a hotplug event" {
 }
 
 test "a facility this library does not watch is dropped" {
-    try testing.expect(to_event(0x0002, pulse.change_new) == null);
+    try testing.expect(to_event(0x0004, pulse.change_new) == null);
     try testing.expect(to_event(0x0005, pulse.change_changed) == null);
+    try testing.expect(to_direction(0x0004) == null);
+}
+
+test "a stream coming, going, or changing is a state change of its direction" {
+    const changes = [_]u32{ pulse.change_new, pulse.change_changed, pulse.change_removed };
+
+    for (changes) |change| {
+        try testing.expectEqual(
+            Device.Event.state_changed,
+            to_event(pulse.facility_sink_input, change).?,
+        );
+
+        try testing.expectEqual(
+            Device.Event.state_changed,
+            to_event(pulse.facility_source_output, change).?,
+        );
+    }
+
+    try testing.expectEqual(Direction.render, to_direction(pulse.facility_sink_input).?);
+    try testing.expectEqual(Direction.capture, to_direction(pulse.facility_source_output).?);
 }
 
 test "an idle subscription reports itself unsubscribed" {

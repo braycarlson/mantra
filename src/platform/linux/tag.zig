@@ -84,6 +84,8 @@ pub const Writer = struct {
     }
 
     pub fn put_string(writer: *Writer, value: ?[]const u8) void {
+        if (value) |string| assert(string.len <= std.math.maxInt(u32));
+
         const text = value orelse {
             writer.tag(.string_null);
 
@@ -96,6 +98,8 @@ pub const Writer = struct {
     }
 
     pub fn put_arbitrary(writer: *Writer, value: []const u8) void {
+        assert(value.len <= std.math.maxInt(u32));
+
         writer.tag(.arbitrary);
         writer.raw_u32(@intCast(value.len));
         writer.bytes(value);
@@ -113,6 +117,28 @@ pub const Writer = struct {
 
         while (index < channels) : (index += 1) {
             writer.raw_u32(level);
+        }
+    }
+
+    pub fn put_sample_spec(writer: *Writer, spec: SampleSpec) void {
+        assert(spec.channels > 0);
+        assert(spec.channels <= channels_max);
+
+        writer.tag(.sample_spec);
+        writer.raw_u8(spec.format);
+        writer.raw_u8(spec.channels);
+        writer.raw_u32(spec.rate);
+    }
+
+    pub fn put_channel_map(writer: *Writer, positions: []const u8) void {
+        assert(positions.len > 0);
+        assert(positions.len <= channels_max);
+
+        writer.tag(.channel_map);
+        writer.raw_u8(@intCast(positions.len));
+
+        for (positions) |position| {
+            writer.raw_u8(position);
         }
     }
 
@@ -169,6 +195,8 @@ pub const Writer = struct {
     }
 
     fn bytes(writer: *Writer, value: []const u8) void {
+        assert(value.len <= std.math.maxInt(u32));
+
         if (writer.len + value.len > writer.buffer.len) {
             writer.overflow = true;
 
@@ -184,6 +212,12 @@ pub const Writer = struct {
 pub const Cvolume = struct {
     channels: u8,
     level: u32,
+};
+
+pub const SampleSpec = struct {
+    channels: u8,
+    format: u8,
+    rate: u32,
 };
 
 pub const Property = struct {
@@ -222,6 +256,8 @@ pub const Reader = struct {
     offset: usize = 0,
 
     pub fn init(buffer: []const u8) Reader {
+        assert(buffer.len <= std.math.maxInt(u32));
+
         const result = Reader{ .buffer = buffer };
 
         assert(result.offset == 0);
@@ -320,6 +356,20 @@ pub const Reader = struct {
         }
 
         return Cvolume{ .channels = channels, .level = highest };
+    }
+
+    pub fn read_sample_spec(reader: *Reader) Error!SampleSpec {
+        try reader.expect(.sample_spec);
+
+        const format = try reader.raw_u8();
+        const channels = try reader.raw_u8();
+        const rate = try reader.raw_u32();
+
+        if (channels == 0) {
+            return Error.Unexpected;
+        }
+
+        return SampleSpec{ .channels = channels, .format = format, .rate = rate };
     }
 
     pub fn skip(reader: *Reader) Error!void {
@@ -446,7 +496,9 @@ pub const Reader = struct {
     }
 
     fn advance(reader: *Reader, count: usize) Error!void {
-        if (reader.offset + count > reader.buffer.len) {
+        assert(reader.offset <= reader.buffer.len);
+
+        if (count > reader.buffer.len - reader.offset) {
             return Error.Truncated;
         }
 
@@ -495,6 +547,41 @@ test "scalars round trip through the writer and the reader" {
     try testing.expectEqual(@as(u8, 0x7f), try reader.read_u8());
     try testing.expect(try reader.read_boolean());
     try testing.expect(!try reader.read_boolean());
+    try testing.expect(reader.is_empty());
+}
+
+test "a sample spec is its tag, the format, the channels, and a big endian rate" {
+    var storage: [16]u8 = undefined;
+    var writer = Writer.init(&storage);
+
+    writer.put_sample_spec(.{ .channels = 2, .format = 5, .rate = 48000 });
+
+    const bytes = try writer.written();
+
+    try testing.expectEqualSlices(u8, &.{ 'a', 5, 2, 0x00, 0x00, 0xbb, 0x80 }, bytes);
+
+    var reader = Reader.init(bytes);
+    const spec = try reader.read_sample_spec();
+
+    try testing.expectEqual(@as(u8, 5), spec.format);
+    try testing.expectEqual(@as(u8, 2), spec.channels);
+    try testing.expectEqual(@as(u32, 48000), spec.rate);
+    try testing.expect(reader.is_empty());
+}
+
+test "a channel map is its tag, a count, and one position per channel" {
+    var storage: [16]u8 = undefined;
+    var writer = Writer.init(&storage);
+
+    writer.put_channel_map(&.{ 1, 2 });
+
+    const bytes = try writer.written();
+
+    try testing.expectEqualSlices(u8, &.{ 'm', 2, 1, 2 }, bytes);
+
+    var reader = Reader.init(bytes);
+
+    try reader.skip();
     try testing.expect(reader.is_empty());
 }
 

@@ -16,10 +16,12 @@ const Steps = struct {
     test_fake: *std.Build.Step,
     test_fmt: *std.Build.Step,
     test_linux: *std.Build.Step,
+    test_live: *std.Build.Step,
     test_unit: *std.Build.Step,
     test_windows: *std.Build.Step,
 };
 
+const TestFilters = []const []const u8;
 const format_paths = [_][]const u8{ "build.zig", "src", "examples" };
 const example_directory = "examples";
 const example_name_bytes_max: u32 = 256;
@@ -49,7 +51,7 @@ pub fn build(builder: *std.Build) void {
     const steps = create_steps(builder);
 
     const filters = builder.option(
-        []const []const u8,
+        TestFilters,
         "test-filter",
         "Skip tests that do not match any filter",
     ) orelse &.{};
@@ -66,6 +68,7 @@ pub fn build(builder: *std.Build) void {
     add_suite(builder, steps.test_unit, &steps, "src/unit_tests.zig", optimize, filters);
     add_suite(builder, steps.test_fake, &steps, "src/fake_tests.zig", optimize, filters);
     add_linux_tests(builder, &steps, optimize, filters);
+    add_live_tests(builder, &steps, optimize, filters);
     add_windows_tests(builder, &steps, target, optimize, filters);
     add_examples(builder, &steps, mantra, target, optimize);
     add_fuzz(builder, &steps, optimize);
@@ -90,6 +93,10 @@ fn create_steps(builder: *std.Build) Steps {
         .test_fake = builder.step("test:fake", "Run the end to end tests against the fake backend"),
         .test_fmt = builder.step("test:fmt", "Check that every source file is formatted"),
         .test_linux = builder.step("test:linux", "Run the PulseAudio tests on a Linux host"),
+        .test_live = builder.step(
+            "test:live",
+            "Load a null sink and stream through it on the session sound server",
+        ),
         .test_unit = builder.step("test:unit", "Run the unit tests and the tidy check"),
         .test_windows = builder.step("test:windows", "Run the WASAPI tests on a Windows host"),
     };
@@ -111,7 +118,7 @@ fn add_suite(
     steps: *const Steps,
     root: []const u8,
     optimize: std.lang.Optimize,
-    filters: []const []const u8,
+    filters: TestFilters,
 ) void {
     assert(std.mem.endsWith(u8, root, ".zig"));
     assert(!std.Io.Dir.path.isAbsolute(root));
@@ -143,7 +150,7 @@ fn add_linux_tests(
     builder: *std.Build,
     steps: *const Steps,
     optimize: std.lang.Optimize,
-    filters: []const []const u8,
+    filters: TestFilters,
 ) void {
     const native = builder.graph.host.result.os.tag == .linux;
     const resolved = if (native) builder.graph.host else builder.resolveTargetQuery(linux_query);
@@ -171,13 +178,45 @@ fn add_linux_tests(
     steps.test_all.dependOn(&run.step);
 }
 
+fn add_live_tests(
+    builder: *std.Build,
+    steps: *const Steps,
+    optimize: std.lang.Optimize,
+    filters: TestFilters,
+) void {
+    assert(steps.test_live != steps.test_all);
+
+    if (builder.graph.host.result.os.tag != .linux) return;
+
+    const module = builder.createModule(.{
+        .root_source_file = builder.path("src/live_tests.zig"),
+        .target = builder.graph.host,
+        .optimize = optimize,
+    });
+
+    const suite = builder.addTest(.{
+        .root_module = module,
+        .filters = filters,
+    });
+
+    const run = builder.addRunArtifact(suite);
+
+    run.has_side_effects = true;
+    run.setCwd(builder.path("."));
+
+    steps.check.dependOn(&suite.step);
+    steps.test_live.dependOn(&run.step);
+}
+
 fn add_windows_tests(
     builder: *std.Build,
     steps: *const Steps,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
-    filters: []const []const u8,
+    filters: TestFilters,
 ) void {
+    if (target.query.os_tag) |os_tag| assert(target.result.os.tag == os_tag);
+
     const resolved = if (target.result.os.tag == .windows)
         target
     else
@@ -217,6 +256,9 @@ fn add_examples(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
 ) void {
+    assert(mantra.resolved_target != null);
+    assert(mantra.resolved_target.?.result.os.tag == target.result.os.tag);
+
     const windows = target.result.os.tag == .windows;
 
     add_example_directory(builder, steps, mantra, target, optimize, .installed);
@@ -303,6 +345,8 @@ fn add_example_run(
     exe: *std.Build.Step.Compile,
     name: []const u8,
 ) void {
+    assert(std.mem.eql(u8, exe.name, name));
+
     const install = builder.addInstallArtifact(exe, .{});
 
     steps.examples.dependOn(&install.step);
@@ -346,6 +390,9 @@ fn add_fuzz(builder: *std.Build, steps: *const Steps, optimize: std.lang.Optimiz
 }
 
 fn link_platform(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    assert(module.resolved_target != null);
+    assert(module.resolved_target.?.result.os.tag == target.result.os.tag);
+
     if (target.result.os.tag != .windows) {
         return;
     }

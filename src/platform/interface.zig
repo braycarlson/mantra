@@ -1,15 +1,27 @@
 const std = @import("std");
 
 const device_module = @import("../device.zig");
+const stream_module = @import("../stream.zig");
 
 const assert = std.debug.assert;
 
 const CapacityError = device_module.CapacityError;
 const Device = device_module.Device;
 const Direction = device_module.Direction;
+const Module = stream_module.Module;
+const Owner = stream_module.Owner;
 const RequestError = device_module.RequestError;
+const Stream = stream_module.Stream;
 
 pub const Listener = *const fn (*anyopaque, Device.Event, ?Direction) void;
+
+pub const Capabilities = struct {
+    modules: bool,
+    states: bool,
+    streams: bool,
+};
+
+pub const Descriptor = i32;
 
 pub const PlatformError = error{
     AccessDenied,
@@ -20,6 +32,7 @@ pub const PlatformError = error{
     ThreadSpawnFailed,
 };
 
+pub const VolumeLevel = f32;
 pub const volume_fraction_max: f32 = 1.0;
 pub const volume_fraction_min: f32 = 0.0;
 
@@ -28,7 +41,7 @@ comptime {
     assert(@typeInfo(PlatformError).error_set.error_names.?.len == 6);
 }
 
-pub fn clamp_volume(level: f32) f32 {
+pub fn clamp_volume(level: VolumeLevel) f32 {
     if (std.math.isNan(level)) {
         return volume_fraction_min;
     }
@@ -47,6 +60,7 @@ pub fn assert_backend(comptime Backend: type) void {
         assert_devices(Backend);
         assert_control(Backend);
         assert_events(Backend);
+        assert_capabilities(Backend);
     }
 }
 
@@ -100,7 +114,7 @@ fn assert_control(comptime Backend: type) void {
     require_method(
         Backend,
         "control_set_volume",
-        fn (*Backend, *const Device.Id, f32) Fallible!void,
+        fn (*Backend, *const Device.Id, VolumeLevel) Fallible!void,
     );
 }
 
@@ -113,6 +127,61 @@ fn assert_events(comptime Backend: type) void {
 
     require_method(Backend, "events_unsubscribe", fn (*Backend) void);
     require_method(Backend, "events_is_subscribed", fn (*Backend) bool);
+}
+
+fn assert_capabilities(comptime Backend: type) void {
+    require_decl(Backend, "capabilities");
+
+    if (@TypeOf(Backend.capabilities) != Capabilities) {
+        @compileError(
+            "mantra backend " ++ @typeName(Backend) ++ ".capabilities is not Capabilities",
+        );
+    }
+
+    if (Backend.capabilities.modules) assert_modules(Backend);
+    if (Backend.capabilities.states) assert_states(Backend);
+    if (Backend.capabilities.streams) assert_streams(Backend);
+}
+
+fn assert_modules(comptime Backend: type) void {
+    const Fallible = PlatformError || RequestError;
+
+    require_method(Backend, "modules_load", fn (*Backend, []const u8, []const u8) Fallible!Module);
+    require_method(Backend, "modules_owner", fn (*Backend, *const Device.Id) Fallible!Owner);
+    require_method(Backend, "modules_unload", fn (*Backend, Module) Fallible!void);
+}
+
+fn assert_states(comptime Backend: type) void {
+    const Fallible = PlatformError || RequestError;
+
+    require_method(
+        Backend,
+        "control_get_state",
+        fn (*Backend, *const Device.Id) Fallible!Device.State,
+    );
+}
+
+fn assert_streams(comptime Backend: type) void {
+    const Opening = CapacityError || PlatformError || RequestError;
+
+    require_method(
+        Backend,
+        "streams_open",
+        fn (*Backend, *const Stream.Options) Opening!Stream.Handle,
+    );
+
+    require_method(Backend, "streams_close", fn (*Backend, Stream.Handle) PlatformError!void);
+    require_method(Backend, "streams_pump", fn (*Backend) PlatformError!void);
+    require_method(Backend, "streams_read", fn (*Backend, Stream.Handle, []f32) u32);
+
+    require_method(
+        Backend,
+        "streams_write",
+        fn (*Backend, Stream.Handle, []const f32) PlatformError!u32,
+    );
+
+    require_method(Backend, "streams_status", fn (*Backend, Stream.Handle) Stream.Status);
+    require_method(Backend, "streams_descriptor", fn (*Backend) ?Descriptor);
 }
 
 fn require_decl(comptime Backend: type, comptime name: []const u8) void {

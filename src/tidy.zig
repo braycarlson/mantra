@@ -11,6 +11,7 @@ const extra_files = [_][]const u8{ "build.zig", "build.zig.zon" };
 const test_registries = [_][]const u8{
     "src/fake_tests.zig",
     "src/linux_tests.zig",
+    "src/live_tests.zig",
     "src/unit_tests.zig",
     "src/windows_tests.zig",
 };
@@ -21,6 +22,7 @@ const entry_points = [_][]const u8{
     "fake_tests.zig",
     "fuzz_tests.zig",
     "linux_tests.zig",
+    "live_tests.zig",
     "unit_tests.zig",
     "windows_tests.zig",
 };
@@ -29,6 +31,7 @@ const boundary_exempt = [_][]const u8{
     "fake_tests.zig",
     "fuzz_tests.zig",
     "linux_tests.zig",
+    "live_tests.zig",
     "unit_tests.zig",
     "windows_tests.zig",
 };
@@ -191,6 +194,7 @@ const Errors = struct {
     fn add(errors: *Errors, path: []const u8, line: usize, message: []const u8) void {
         assert(path.len > 0);
         assert(line > 0);
+        assert(message.len > 0);
 
         errors.count += 1;
 
@@ -208,6 +212,8 @@ const Errors = struct {
     ) void {
         assert(path.len > 0);
         assert(line > 0);
+        comptime assert(format.len > 0);
+        comptime assert(args.len > 0);
 
         errors.count += 1;
 
@@ -258,6 +264,8 @@ fn line_columns(line: []const u8) usize {
 }
 
 fn indent_of(line: []const u8) []const u8 {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     var index: usize = 0;
 
     while (index < line.len) : (index += 1) {
@@ -272,14 +280,20 @@ fn indent_of(line: []const u8) []const u8 {
 }
 
 fn trimmed_of(line: []const u8) []const u8 {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     return std.mem.trim(u8, line, " \t\r");
 }
 
 fn is_blank(line: []const u8) bool {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     return trimmed_of(line).len == 0;
 }
 
 fn is_guard(line: []const u8) bool {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     const trimmed = trimmed_of(line);
 
     for (guard_keywords) |keyword| {
@@ -290,6 +304,8 @@ fn is_guard(line: []const u8) bool {
 }
 
 fn is_declaration(line: []const u8) bool {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     const trimmed = trimmed_of(line);
 
     const opens = std.mem.startsWith(u8, trimmed, "const ") or
@@ -303,6 +319,8 @@ fn is_declaration(line: []const u8) bool {
 }
 
 fn is_control_flow(line: []const u8) bool {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     const trimmed = trimmed_of(line);
 
     for (breathing_keywords) |keyword| {
@@ -313,6 +331,8 @@ fn is_control_flow(line: []const u8) bool {
 }
 
 fn opens_scope(line: []const u8) bool {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     const trimmed = trimmed_of(line);
 
     if (trimmed.len == 0) {
@@ -323,6 +343,8 @@ fn opens_scope(line: []const u8) bool {
 }
 
 fn closes_scope(line: []const u8) bool {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     const trimmed = trimmed_of(line);
 
     if (trimmed.len == 0) {
@@ -333,6 +355,8 @@ fn closes_scope(line: []const u8) bool {
 }
 
 fn opens_statement(line: []const u8) bool {
+    assert(std.mem.findScalar(u8, line, '\n') == null);
+
     const trimmed = trimmed_of(line);
     if (trimmed.len == 0) return false;
     if (indent_of(line).len == 0) return false;

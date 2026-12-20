@@ -7,6 +7,31 @@ pub const Device = struct {
     is_default: bool,
     name: [name_bytes_max]u8,
     name_len: u16,
+    state: State,
+
+    pub const State = enum(u8) {
+        unknown = 0,
+        running = 1,
+        idle = 2,
+        suspended = 3,
+
+        pub fn is_valid(state: State) bool {
+            return @backingInt(state) <= @backingInt(State.suspended);
+        }
+
+        pub fn to_string(state: State) []const u8 {
+            const result = switch (state) {
+                .unknown => "unknown",
+                .running => "running",
+                .idle => "idle",
+                .suspended => "suspended",
+            };
+
+            assert(result.len > 0);
+
+            return result;
+        }
+    };
 
     pub const Event = enum(u8) {
         added = 0,
@@ -137,10 +162,12 @@ pub const Device = struct {
 
     pub const Options = struct {
         is_default: bool = false,
+        state: State = .unknown,
     };
 
     pub fn init(id: Id, name: []const u8, options: Options) Device {
         assert(id.is_valid());
+        assert(name.len > 0);
 
         const length: u16 = @intCast(@min(name.len, name_bytes_max));
 
@@ -149,6 +176,7 @@ pub const Device = struct {
             .is_default = options.is_default,
             .name = @splat(0),
             .name_len = length,
+            .state = options.state,
         };
 
         @memcpy(result.name[0..length], name[0..length]);
@@ -166,6 +194,10 @@ pub const Device = struct {
 
     pub fn is_valid(device: *const Device) bool {
         if (!device.id.is_valid()) {
+            return false;
+        }
+
+        if (!device.state.is_valid()) {
             return false;
         }
 
@@ -196,12 +228,14 @@ pub const Direction = enum(u8) {
 pub const CapacityError = error{
     DevicesExhausted,
     IdTooLong,
+    StreamsExhausted,
 };
 
 pub const RequestError = error{
     DefaultMissing,
     DeviceUnknown,
     IdEmpty,
+    ModuleRefused,
 };
 
 pub const count_max: u32 = 32;
@@ -270,6 +304,24 @@ test "every event names itself" {
     try testing.expectEqualStrings("state_changed", Device.Event.state_changed.to_string());
     try testing.expectEqualStrings("default_changed", Device.Event.default_changed.to_string());
     try testing.expect(Device.Event.removed.is_valid());
+}
+
+test "every run state names itself" {
+    try testing.expectEqualStrings("unknown", Device.State.unknown.to_string());
+    try testing.expectEqualStrings("running", Device.State.running.to_string());
+    try testing.expectEqualStrings("idle", Device.State.idle.to_string());
+    try testing.expectEqualStrings("suspended", Device.State.suspended.to_string());
+    try testing.expect(Device.State.suspended.is_valid());
+}
+
+test "a device reports the run state it was built with and none by default" {
+    const id = try Device.Id.init(.capture, "microphone");
+    const running = Device.init(id, "Microphone", .{ .state = .running });
+    const plain = Device.init(id, "Microphone", .{});
+
+    try testing.expectEqual(Device.State.running, running.state);
+    try testing.expectEqual(Device.State.unknown, plain.state);
+    try testing.expect(running.is_valid());
 }
 
 test "an identifier carries its direction and its text" {

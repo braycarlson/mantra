@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const linux = std.os.linux;
 
 const Tag = tag.Tag;
+const Volume = u32;
 
 pub const Error = error{
     Auth,
@@ -23,11 +24,17 @@ pub const Error = error{
 pub const Command = enum(u32) {
     err = 0,
     reply = 2,
+    create_playback_stream = 3,
+    delete_playback_stream = 4,
+    create_record_stream = 5,
+    delete_record_stream = 6,
     auth = 8,
     set_client_name = 9,
     get_server_info = 20,
     get_sink_info_list = 22,
     get_source_info_list = 24,
+    get_sink_input_info_list = 30,
+    get_source_output_info_list = 32,
     subscribe = 35,
     set_sink_volume = 36,
     set_source_volume = 38,
@@ -35,13 +42,27 @@ pub const Command = enum(u32) {
     set_source_mute = 40,
     set_default_sink = 44,
     set_default_source = 45,
+    load_module = 51,
+    unload_module = 52,
+    request = 61,
+    overflow = 62,
+    underflow = 63,
+    playback_stream_killed = 64,
+    record_stream_killed = 65,
     subscribe_event = 66,
+    started = 86,
+};
+
+pub const Frame = struct {
+    body: []const u8,
+    channel: u32,
 };
 
 pub const protocol_version: u32 = 32;
 pub const cookie_bytes: u32 = 256;
 pub const descriptor_bytes: u32 = 20;
-pub const packet_bytes_max: u32 = 1024 * 64;
+pub const frame_bytes_max: u32 = 16 * 1024 * 1024;
+pub const packet_bytes_max: u32 = 256 * 1024;
 pub const payload_bytes_max: u32 = 4096;
 pub const path_bytes_max: u32 = 108;
 pub const channel_packet: u32 = 0xffffffff;
@@ -52,15 +73,24 @@ pub const version_mask: u32 = 0x0000ffff;
 pub const prologue_bytes: u32 = 10;
 pub const subscription_mask_sink: u32 = 0x0001;
 pub const subscription_mask_source: u32 = 0x0002;
+pub const subscription_mask_sink_input: u32 = 0x0004;
+pub const subscription_mask_source_output: u32 = 0x0008;
 pub const subscription_mask_server: u32 = 0x0080;
 pub const facility_mask: u32 = 0x000f;
 pub const facility_sink: u32 = 0x0000;
 pub const facility_source: u32 = 0x0001;
+pub const facility_sink_input: u32 = 0x0002;
+pub const facility_source_output: u32 = 0x0003;
 pub const facility_server: u32 = 0x0007;
 pub const change_mask: u32 = 0x0030;
 pub const change_new: u32 = 0x0000;
 pub const change_changed: u32 = 0x0010;
 pub const change_removed: u32 = 0x0020;
+pub const seek_relative: u32 = 0;
+pub const state_idle: u32 = 1;
+pub const state_running: u32 = 0;
+pub const state_suspended: u32 = 2;
+pub const streams_max: u32 = 1024;
 const socket_env = "PULSE_SERVER";
 const runtime_env = "XDG_RUNTIME_DIR";
 const home_env = "HOME";
@@ -72,6 +102,7 @@ comptime {
     assert(cookie_bytes == 256);
     assert(descriptor_bytes == 20);
     assert(packet_bytes_max > payload_bytes_max);
+    assert(frame_bytes_max % packet_bytes_max == 0);
     assert(path_bytes_max > socket_suffix.len);
     assert(volume_norm > 0);
     assert(packets_max > 0);
@@ -86,6 +117,9 @@ pub const Device = struct {
     name_len: u16 = 0,
     description: [device_module.name_bytes_max]u8 = @splat(0),
     description_len: u16 = 0,
+    owner_module: u32 = index_invalid,
+    state: device_module.Device.State = .unknown,
+    streams_uncorked: u32 = 0,
     volume: u32 = 0,
 
     pub fn get_name(device: *const Device) []const u8 {
@@ -104,6 +138,38 @@ pub const DeviceList = struct {
     pub fn slice(list: *const DeviceList) []const Device {
         return list.items[0..list.count];
     }
+
+    pub fn find(list: *const DeviceList, name: []const u8) ?*const Device {
+        assert(list.count <= device_module.count_max);
+        assert(name.len > 0);
+
+        for (list.items[0..list.count]) |*device| {
+            if (std.mem.eql(u8, device.get_name(), name)) return device;
+        }
+
+        return null;
+    }
+
+    pub fn attach(list: *DeviceList, stream: StreamInfo) void {
+        assert(list.count <= device_module.count_max);
+
+        if (stream.corked) return;
+
+        for (list.items[0..list.count]) |*device| {
+            if (device.index != stream.device) continue;
+
+            device.streams_uncorked += 1;
+
+            assert(device.streams_uncorked <= streams_max);
+
+            return;
+        }
+    }
+};
+
+pub const StreamInfo = struct {
+    corked: bool,
+    device: u32,
 };
 
 pub const Defaults = struct {
@@ -138,7 +204,7 @@ pub fn to_pulse_volume(level: f32) u32 {
     return result;
 }
 
-pub fn from_pulse_volume(value: u32) f32 {
+pub fn from_pulse_volume(value: Volume) f32 {
     const raw = @as(f32, @floatFromInt(value)) / @as(f32, @floatFromInt(volume_norm));
     const result = std.math.clamp(raw, 0.0, 1.0);
 
@@ -149,18 +215,19 @@ pub fn from_pulse_volume(value: u32) f32 {
 }
 
 pub const Connection = struct {
-    packet: [packet_bytes_max]u8 = undefined,
-    payload: [payload_bytes_max]u8 = undefined,
-    sequence: u32 = 0,
-    socket: ?sys.Fd = null,
-    version: u32 = protocol_version,
+    packet: [packet_bytes_max]u8,
+    payload: [payload_bytes_max]u8,
+    sequence: u32,
+    socket: ?sys.Fd,
+    version: u32,
 
-    pub fn init() Connection {
-        const result = Connection{};
+    pub fn init(connection: *Connection) void {
+        connection.sequence = 0;
+        connection.socket = null;
+        connection.version = protocol_version;
 
-        assert(result.socket == null);
-
-        return result;
+        assert(connection.socket == null);
+        assert(connection.version == protocol_version);
     }
 
     pub fn open(connection: *Connection, client: []const u8) Error!void {
@@ -328,8 +395,44 @@ pub const Connection = struct {
         _ = try connection.request(command, body);
     }
 
+    pub fn count_streams(connection: *Connection, command: Command, out: *DeviceList) Error!void {
+        assert(command == .get_sink_input_info_list or command == .get_source_output_info_list);
+        assert(out.count <= device_module.count_max);
+
+        var writer = tag.Writer.init(&connection.payload);
+
+        const body = writer.written() catch {
+            return Error.Overflow;
+        };
+
+        const reply = try connection.request(command, body);
+
+        var reader = tag.Reader.init(reply);
+        var record: u32 = 0;
+
+        while (record < streams_max) : (record += 1) {
+            if (reader.is_empty()) {
+                return;
+            }
+
+            const stream = read_stream(&reader, connection.version, command) catch {
+                return Error.Protocol;
+            };
+
+            out.attach(stream);
+        }
+
+        if (!reader.is_empty()) {
+            return Error.Exhausted;
+        }
+    }
+
     pub fn subscribe(connection: *Connection, mask: u32) Error!void {
-        const known = subscription_mask_sink | subscription_mask_source | subscription_mask_server;
+        const known = subscription_mask_sink |
+            subscription_mask_source |
+            subscription_mask_sink_input |
+            subscription_mask_source_output |
+            subscription_mask_server;
 
         assert(mask != 0);
         assert(mask & ~known == 0);
@@ -445,7 +548,49 @@ pub const Connection = struct {
         _ = try connection.request(.set_client_name, body);
     }
 
-    fn request(connection: *Connection, command: Command, body: []const u8) Error![]const u8 {
+    pub fn load_module(connection: *Connection, name: []const u8, arguments: []const u8) Error!u32 {
+        assert(name.len > 0);
+        assert(arguments.len < payload_bytes_max);
+
+        var writer = tag.Writer.init(&connection.payload);
+
+        writer.put_string(name);
+        writer.put_string(arguments);
+
+        const body = writer.written() catch {
+            return Error.Overflow;
+        };
+
+        const reply = try connection.request(.load_module, body);
+
+        var reader = tag.Reader.init(reply);
+
+        const index = reader.read_u32() catch {
+            return Error.Protocol;
+        };
+
+        if (index == index_invalid) {
+            return Error.Protocol;
+        }
+
+        return index;
+    }
+
+    pub fn unload_module(connection: *Connection, index: u32) Error!void {
+        assert(index != index_invalid);
+
+        var writer = tag.Writer.init(&connection.payload);
+
+        writer.put_u32(index);
+
+        const body = writer.written() catch {
+            return Error.Overflow;
+        };
+
+        _ = try connection.request(.unload_module, body);
+    }
+
+    pub fn send_command(connection: *Connection, command: Command, body: []const u8) Error!u32 {
         assert(body.len <= payload_bytes_max);
 
         const handle = connection.socket orelse {
@@ -460,11 +605,10 @@ pub const Connection = struct {
 
         const length: u32 = @intCast(body.len + prologue_bytes);
 
-        std.mem.writeInt(u32, header[0..4], length, .big);
-        std.mem.writeInt(u32, header[4..8], channel_packet, .big);
-        std.mem.writeInt(u32, header[8..12], 0, .big);
-        std.mem.writeInt(u32, header[12..16], 0, .big);
-        std.mem.writeInt(u32, header[16..20], 0, .big);
+        descriptor_encode(
+            header[0..descriptor_bytes],
+            .{ .channel = channel_packet, .length = length },
+        );
 
         header[20] = @backingInt(Tag.uint32);
 
@@ -482,6 +626,35 @@ pub const Connection = struct {
             return Error.Transport;
         };
 
+        return serial;
+    }
+
+    pub fn send_memblock(connection: *Connection, channel: u32, data: []const u8) Error!void {
+        assert(channel != channel_packet);
+        assert(data.len > 0);
+        assert(data.len <= packet_bytes_max);
+
+        const handle = connection.socket orelse {
+            return Error.Transport;
+        };
+
+        var descriptor: [descriptor_bytes]u8 = undefined;
+
+        descriptor_encode(&descriptor, .{ .channel = channel, .length = @intCast(data.len) });
+
+        sys.write_all(handle, &descriptor) catch {
+            return Error.Transport;
+        };
+
+        sys.write_all(handle, data) catch {
+            return Error.Transport;
+        };
+    }
+
+    fn request(connection: *Connection, command: Command, body: []const u8) Error![]const u8 {
+        assert(body.len <= payload_bytes_max);
+
+        const serial = try connection.send_command(command, body);
         var attempts: u32 = 0;
 
         while (attempts < packets_max) : (attempts += 1) {
@@ -516,6 +689,14 @@ pub const Connection = struct {
     }
 
     fn receive(connection: *Connection) Error![]const u8 {
+        const frame = try connection.receive_frame();
+
+        assert(frame.body.len <= packet_bytes_max);
+
+        return frame.body;
+    }
+
+    pub fn receive_frame(connection: *Connection) Error!Frame {
         const handle = connection.socket orelse {
             return Error.Transport;
         };
@@ -527,13 +708,16 @@ pub const Connection = struct {
         };
 
         const length = std.mem.readInt(u32, descriptor[0..4], .big);
+        const channel = std.mem.readInt(u32, descriptor[4..8], .big);
 
         if (length > packet_bytes_max) {
-            return Error.Protocol;
+            try connection.discard(handle, length);
+
+            return Error.Exhausted;
         }
 
         if (length == 0) {
-            return connection.packet[0..0];
+            return .{ .body = connection.packet[0..0], .channel = channel };
         }
 
         const body = connection.packet[0..length];
@@ -542,14 +726,56 @@ pub const Connection = struct {
             return Error.Transport;
         };
 
-        return body;
+        return .{ .body = body, .channel = channel };
+    }
+
+    fn discard(connection: *Connection, handle: sys.Fd, length: u32) Error!void {
+        assert(connection.socket == handle);
+        assert(length > packet_bytes_max);
+
+        if (length > frame_bytes_max) {
+            connection.close();
+
+            return Error.Protocol;
+        }
+
+        const chunks = @divCeil(length, packet_bytes_max);
+
+        assert(chunks <= frame_bytes_max / packet_bytes_max);
+
+        var chunk_index: u32 = 0;
+
+        while (chunk_index < chunks) : (chunk_index += 1) {
+            const start = chunk_index * packet_bytes_max;
+            const size = @min(packet_bytes_max, length - start);
+
+            sys.read_all(handle, connection.packet[0..size]) catch {
+                return Error.Transport;
+            };
+        }
     }
 };
+
+pub const Descriptor = struct {
+    channel: u32,
+    length: u32,
+};
+
+pub fn descriptor_encode(buffer: *[descriptor_bytes]u8, descriptor: Descriptor) void {
+    assert(descriptor.length <= packet_bytes_max);
+    assert(buffer.len == descriptor_bytes);
+
+    std.mem.writeInt(u32, buffer[0..4], descriptor.length, .big);
+    std.mem.writeInt(u32, buffer[4..8], descriptor.channel, .big);
+    std.mem.writeInt(u32, buffer[8..12], 0, .big);
+    std.mem.writeInt(u32, buffer[12..16], 0, .big);
+    std.mem.writeInt(u32, buffer[16..20], seek_relative, .big);
+}
 
 pub const ports_max: u32 = 64;
 pub const formats_max: u32 = 32;
 
-fn read_device(reader: *tag.Reader, version: u32, formats_from: u32) tag.Error!Device {
+pub fn read_device(reader: *tag.Reader, version: u32, formats_from: u32) tag.Error!Device {
     var device = Device{};
 
     device.index = try reader.read_u32();
@@ -563,7 +789,7 @@ fn read_device(reader: *tag.Reader, version: u32, formats_from: u32) tag.Error!D
     try reader.skip();
     try reader.skip();
 
-    _ = try reader.read_u32();
+    device.owner_module = try reader.read_u32();
 
     const volume = try reader.read_cvolume();
 
@@ -586,9 +812,11 @@ fn read_device(reader: *tag.Reader, version: u32, formats_from: u32) tag.Error!D
 
     if (version >= 15) {
         try reader.skip();
-        try reader.skip();
-        try reader.skip();
-        try reader.skip();
+
+        device.state = state_of(try reader.read_u32());
+
+        _ = try reader.read_u32();
+        _ = try reader.read_u32();
     }
 
     if (version >= 16) {
@@ -600,6 +828,17 @@ fn read_device(reader: *tag.Reader, version: u32, formats_from: u32) tag.Error!D
     }
 
     return device;
+}
+
+fn state_of(raw: u32) device_module.Device.State {
+    const result: device_module.Device.State = switch (raw) {
+        state_running => .running,
+        state_idle => .idle,
+        state_suspended => .suspended,
+        else => .unknown,
+    };
+
+    return result;
 }
 
 fn read_ports(reader: *tag.Reader, version: u32) tag.Error!void {
@@ -643,9 +882,89 @@ fn read_formats(reader: *tag.Reader) tag.Error!void {
     }
 }
 
+fn read_stream(reader: *tag.Reader, version: u32, command: Command) tag.Error!StreamInfo {
+    assert(command == .get_sink_input_info_list or command == .get_source_output_info_list);
+
+    const result = switch (command) {
+        .get_sink_input_info_list => try read_sink_input(reader, version),
+        .get_source_output_info_list => try read_source_output(reader, version),
+        else => unreachable,
+    };
+
+    return result;
+}
+
+pub fn read_sink_input(reader: *tag.Reader, version: u32) tag.Error!StreamInfo {
+    var result: StreamInfo = .{ .corked = false, .device = index_invalid };
+
+    _ = try reader.read_u32();
+    _ = try reader.read_string();
+    _ = try reader.read_u32();
+    _ = try reader.read_u32();
+
+    result.device = try reader.read_u32();
+
+    try reader.skip();
+    try reader.skip();
+    try reader.skip();
+    try reader.skip();
+    try reader.skip();
+
+    _ = try reader.read_string();
+    _ = try reader.read_string();
+
+    if (version >= 11) _ = try reader.read_boolean();
+    if (version >= 13) try reader.skip();
+    if (version >= 19) result.corked = try reader.read_boolean();
+
+    if (version >= 20) {
+        _ = try reader.read_boolean();
+        _ = try reader.read_boolean();
+    }
+
+    if (version >= 21) try reader.skip();
+
+    return result;
+}
+
+pub fn read_source_output(reader: *tag.Reader, version: u32) tag.Error!StreamInfo {
+    var result: StreamInfo = .{ .corked = false, .device = index_invalid };
+
+    _ = try reader.read_u32();
+    _ = try reader.read_string();
+    _ = try reader.read_u32();
+    _ = try reader.read_u32();
+
+    result.device = try reader.read_u32();
+
+    try reader.skip();
+    try reader.skip();
+    try reader.skip();
+    try reader.skip();
+
+    _ = try reader.read_string();
+    _ = try reader.read_string();
+
+    if (version >= 13) try reader.skip();
+    if (version >= 19) result.corked = try reader.read_boolean();
+
+    if (version >= 22) {
+        try reader.skip();
+
+        _ = try reader.read_boolean();
+        _ = try reader.read_boolean();
+        _ = try reader.read_boolean();
+
+        try reader.skip();
+    }
+
+    return result;
+}
+
 fn copy_into(buffer: []u8, text: ?[]const u8) u16 {
     assert(buffer.len > 0);
     assert(buffer.len <= std.math.maxInt(u16));
+    if (text) |received| assert(received.len <= packet_bytes_max);
 
     const source = text orelse return 0;
     const length: u16 = @intCast(@min(source.len, buffer.len));
@@ -765,7 +1084,9 @@ test "the volume mapping round trips within one step" {
 }
 
 test "a fresh connection owns no socket" {
-    var connection = Connection.init();
+    var connection: Connection = undefined;
+
+    connection.init();
 
     try testing.expect(!connection.is_open());
 
@@ -786,4 +1107,408 @@ test "the command numbers match the native protocol" {
     try testing.expectEqual(@as(u32, 44), @backingInt(Command.set_default_sink));
     try testing.expectEqual(@as(u32, 45), @backingInt(Command.set_default_source));
     try testing.expectEqual(@as(u32, 66), @backingInt(Command.subscribe_event));
+    try testing.expectEqual(@as(u32, 3), @backingInt(Command.create_playback_stream));
+    try testing.expectEqual(@as(u32, 4), @backingInt(Command.delete_playback_stream));
+    try testing.expectEqual(@as(u32, 5), @backingInt(Command.create_record_stream));
+    try testing.expectEqual(@as(u32, 6), @backingInt(Command.delete_record_stream));
+    try testing.expectEqual(@as(u32, 51), @backingInt(Command.load_module));
+    try testing.expectEqual(@as(u32, 52), @backingInt(Command.unload_module));
+    try testing.expectEqual(@as(u32, 61), @backingInt(Command.request));
+    try testing.expectEqual(@as(u32, 62), @backingInt(Command.overflow));
+    try testing.expectEqual(@as(u32, 63), @backingInt(Command.underflow));
+    try testing.expectEqual(@as(u32, 64), @backingInt(Command.playback_stream_killed));
+    try testing.expectEqual(@as(u32, 65), @backingInt(Command.record_stream_killed));
+    try testing.expectEqual(@as(u32, 86), @backingInt(Command.started));
+}
+
+test "a memblock descriptor carries its length, channel, and a relative seek" {
+    var descriptor: [descriptor_bytes]u8 = undefined;
+
+    descriptor_encode(&descriptor, .{ .channel = 7, .length = 3840 });
+
+    const expected = [_]u8{
+        0x00, 0x00, 0x0f, 0x00,
+        0x00, 0x00, 0x00, 0x07,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    };
+
+    try testing.expectEqualSlices(u8, &expected, &descriptor);
+}
+
+test "a command packet descriptor uses the control channel" {
+    var descriptor: [descriptor_bytes]u8 = undefined;
+
+    descriptor_encode(&descriptor, .{ .channel = channel_packet, .length = prologue_bytes });
+
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x0a }, descriptor[0..4]);
+    try testing.expectEqualSlices(u8, &.{ 0xff, 0xff, 0xff, 0xff }, descriptor[4..8]);
+}
+
+const Record = struct {
+    bytes: [record_bytes_max]u8 = undefined,
+    len: usize = 0,
+
+    fn put(record: *Record, chunk: []const u8) void {
+        assert(record.len + chunk.len <= record_bytes_max);
+
+        @memcpy(record.bytes[record.len..][0..chunk.len], chunk);
+
+        record.len += chunk.len;
+    }
+
+    fn slice(record: *const Record) []const u8 {
+        assert(record.len <= record_bytes_max);
+
+        return record.bytes[0..record.len];
+    }
+};
+
+const record_bytes_max: usize = 512;
+const record_base = [_]u8{ 'L', 0, 0, 0, 7 } ++
+    "tvirtual\x00" ++
+    "tVirtual\x00" ++
+    [_]u8{ 'a', 5, 2, 0, 0, 0xbb, 0x80 } ++
+    [_]u8{ 'm', 2, 1, 2 } ++
+    [_]u8{ 'L', 0, 0, 0, 3 } ++
+    [_]u8{ 'v', 2, 0, 0, 0x80, 0, 0, 0, 0x80, 0 } ++
+    [_]u8{'1'} ++
+    [_]u8{ 'L', 0, 0, 0, 8 } ++
+    "tvirtual.monitor\x00" ++
+    [_]u8{ 'U', 0, 0, 0, 0, 0, 0, 0x4e, 0x20 } ++
+    "tPipeWire\x00" ++
+    [_]u8{ 'L', 0, 0, 0, 0x26 };
+const record_proplist = [_]u8{ 'P', 't', 'k', 0, 'L', 0, 0, 0, 2, 'x', 0, 0, 0, 2, 'v', 0, 'N' };
+const record_latency_configured = [_]u8{ 'U', 0, 0, 0, 0, 0, 0, 0, 0 };
+const record_volume_base = [_]u8{ 'V', 0, 1, 0, 0 };
+const record_volume_steps = [_]u8{ 'L', 0, 1, 0, 1 };
+const record_card = [_]u8{ 'L', 0xff, 0xff, 0xff, 0xff };
+const record_ports = [_]u8{ 'L', 0, 0, 0, 1 } ++
+    "tanalog-output\x00" ++
+    "tAnalog Output\x00" ++
+    [_]u8{ 'L', 0, 0, 0, 100 } ++
+    [_]u8{ 'L', 0, 0, 0, 2 } ++
+    "tanalog-output\x00";
+const record_formats = [_]u8{ 'B', 1, 'f', 'B', 1, 'P', 'N' };
+
+fn record_encode(record: *Record, version: u32, state: []const u8) void {
+    assert(version == 14 or version == 32);
+    assert(state.len == 5);
+
+    record.put(record_base);
+    record.put(&record_proplist);
+    record.put(&record_latency_configured);
+
+    if (version == 32) {
+        record.put(&record_volume_base);
+        record.put(state);
+        record.put(&record_volume_steps);
+        record.put(&record_card);
+        record.put(record_ports);
+        record.put(&record_formats);
+    }
+}
+
+fn record_state(value: u32) [5]u8 {
+    var result: [5]u8 = .{ 'L', 0, 0, 0, 0 };
+
+    std.mem.writeInt(u32, result[1..5], value, .big);
+
+    assert(result[0] == 'L');
+
+    return result;
+}
+
+test "a sink record at protocol 32 carries its run state between the base volume and the steps" {
+    var record = Record{};
+
+    record_encode(&record, 32, &record_state(1));
+
+    var reader = tag.Reader.init(record.slice());
+    const device = try read_device(&reader, 32, 21);
+
+    try testing.expect(reader.is_empty());
+    try testing.expectEqual(@as(u32, 7), device.index);
+    try testing.expectEqual(@as(u32, 3), device.owner_module);
+    try testing.expectEqualStrings("virtual", device.get_name());
+    try testing.expectEqualStrings("Virtual", device.get_description());
+    try testing.expectEqual(@as(u8, 2), device.channels);
+    try testing.expectEqual(@as(u32, 0x8000), device.volume);
+    try testing.expect(device.muted);
+    try testing.expectEqual(device_module.Device.State.idle, device.state);
+}
+
+test "each wire state maps to its run state in sink and source records alike" {
+    const State = device_module.Device.State;
+
+    const cases = [_]struct { u32, State }{
+        .{ 0, .running },
+        .{ 1, .idle },
+        .{ 2, .suspended },
+        .{ 3, .unknown },
+        .{ 0xffff_ffff, .unknown },
+        .{ 0xffff_fffe, .unknown },
+        .{ 0xffff_fffd, .unknown },
+    };
+
+    for (cases) |case| {
+        var record = Record{};
+
+        record_encode(&record, 32, &record_state(case[0]));
+
+        var sink = tag.Reader.init(record.slice());
+        var source = tag.Reader.init(record.slice());
+
+        try testing.expectEqual(case[1], (try read_device(&sink, 32, 21)).state);
+        try testing.expectEqual(case[1], (try read_device(&source, 32, 22)).state);
+        try testing.expect(sink.is_empty());
+        try testing.expect(source.is_empty());
+    }
+}
+
+test "a record from before protocol 15 carries no run state" {
+    var record = Record{};
+
+    record_encode(&record, 14, &record_state(0));
+
+    var reader = tag.Reader.init(record.slice());
+    const device = try read_device(&reader, 14, 21);
+
+    try testing.expect(reader.is_empty());
+    try testing.expectEqualStrings("virtual", device.get_name());
+    try testing.expectEqual(device_module.Device.State.unknown, device.state);
+}
+
+test "a run state of the wrong type is refused rather than read" {
+    var record = Record{};
+
+    record_encode(&record, 32, &.{ 'V', 0, 0, 0, 1 });
+
+    var reader = tag.Reader.init(record.slice());
+
+    try testing.expectError(tag.Error.Unexpected, read_device(&reader, 32, 21));
+}
+
+const StreamKind = enum {
+    sink_input,
+    source_output,
+};
+
+const stream_head = [_]u8{ 'L', 0, 0, 0, 0x2a } ++
+    "tPlayback\x00" ++
+    [_]u8{ 'L', 0xff, 0xff, 0xff, 0xff } ++
+    [_]u8{ 'L', 0, 0, 0, 5 };
+const stream_spec = [_]u8{ 'a', 5, 1, 0, 0, 0xbb, 0x80, 'm', 1, 0 };
+const stream_volume = [_]u8{ 'v', 1, 0, 1, 0, 0 };
+const stream_latency = [_]u8{ 'U', 0, 0, 0, 0, 0, 0, 0x27, 0x10, 'U', 0, 0, 0, 0, 0, 0, 0, 0 };
+const stream_methods = "tspeex-float-1\x00" ++ "tPipeWire\x00";
+const stream_format = [_]u8{ 'f', 'B', 1, 'P', 'N' };
+
+fn stream_encode(record: *Record, kind: StreamKind, version: u32, device: u32, corked: bool) void {
+    assert(version == 18 or version == 32);
+
+    var device_field: [5]u8 = .{ 'L', 0, 0, 0, 0 };
+
+    std.mem.writeInt(u32, device_field[1..5], device, .big);
+
+    record.put(stream_head);
+    record.put(&device_field);
+    record.put(&stream_spec);
+
+    if (kind == .sink_input) record.put(&stream_volume);
+
+    record.put(&stream_latency);
+    record.put(stream_methods);
+
+    if (kind == .sink_input) record.put(&.{'0'});
+
+    record.put(&record_proplist);
+
+    if (version == 18) return;
+
+    record.put(if (corked) &.{'1'} else &.{'0'});
+
+    if (kind == .source_output) record.put(&stream_volume);
+    if (kind == .source_output) record.put(&.{'0'});
+
+    record.put(&.{ '1', '1' });
+    record.put(&stream_format);
+}
+
+test "a sink input record at protocol 32 names its sink and whether it is corked" {
+    var record = Record{};
+
+    stream_encode(&record, .sink_input, 32, 9, true);
+
+    var reader = tag.Reader.init(record.slice());
+    const stream = try read_sink_input(&reader, 32);
+
+    try testing.expect(reader.is_empty());
+    try testing.expectEqual(@as(u32, 9), stream.device);
+    try testing.expect(stream.corked);
+}
+
+test "a source output record at protocol 32 names its source and whether it is corked" {
+    var record = Record{};
+
+    stream_encode(&record, .source_output, 32, 12, false);
+
+    var reader = tag.Reader.init(record.slice());
+    const stream = try read_source_output(&reader, 32);
+
+    try testing.expect(reader.is_empty());
+    try testing.expectEqual(@as(u32, 12), stream.device);
+    try testing.expect(!stream.corked);
+}
+
+test "a stream record from before protocol 19 is never corked" {
+    var sink_record = Record{};
+    var source_record = Record{};
+
+    stream_encode(&sink_record, .sink_input, 18, 3, true);
+    stream_encode(&source_record, .source_output, 18, 4, true);
+
+    var sink = tag.Reader.init(sink_record.slice());
+    var source = tag.Reader.init(source_record.slice());
+    const playback = try read_sink_input(&sink, 18);
+    const capture = try read_source_output(&source, 18);
+
+    try testing.expect(sink.is_empty());
+    try testing.expect(source.is_empty());
+    try testing.expect(!playback.corked);
+    try testing.expect(!capture.corked);
+    try testing.expectEqual(@as(u32, 3), playback.device);
+    try testing.expectEqual(@as(u32, 4), capture.device);
+}
+
+test "a sink input record read as a source output is refused" {
+    var record = Record{};
+
+    stream_encode(&record, .sink_input, 32, 9, false);
+
+    var reader = tag.Reader.init(record.slice());
+
+    try testing.expectError(tag.Error.Unexpected, read_source_output(&reader, 32));
+}
+
+test "only an uncorked stream attaches, and only to the device it names" {
+    var list = DeviceList{};
+
+    list.items[0].index = 3;
+    list.items[1].index = 9;
+    list.count = 2;
+
+    list.attach(.{ .corked = false, .device = 9 });
+    list.attach(.{ .corked = false, .device = 9 });
+    list.attach(.{ .corked = true, .device = 9 });
+    list.attach(.{ .corked = false, .device = 77 });
+    list.attach(.{ .corked = false, .device = index_invalid });
+
+    try testing.expectEqual(@as(u32, 0), list.items[0].streams_uncorked);
+    try testing.expectEqual(@as(u32, 2), list.items[1].streams_uncorked);
+}
+
+test "the stream list commands and subscription masks match the native protocol" {
+    try testing.expectEqual(@as(u32, 30), @backingInt(Command.get_sink_input_info_list));
+    try testing.expectEqual(@as(u32, 32), @backingInt(Command.get_source_output_info_list));
+    try testing.expectEqual(@as(u32, 0x0004), subscription_mask_sink_input);
+    try testing.expectEqual(@as(u32, 0x0008), subscription_mask_source_output);
+    try testing.expectEqual(@as(u32, 2), facility_sink_input);
+    try testing.expectEqual(@as(u32, 3), facility_source_output);
+}
+
+fn frames_write(fd: sys.Fd, length: u32) void {
+    assert(fd >= 0);
+    assert(length > packet_bytes_max);
+    assert(length <= frame_bytes_max);
+
+    defer sys.close(fd);
+
+    var header: [descriptor_bytes]u8 = @splat(0);
+
+    std.mem.writeInt(u32, header[0..4], length, .big);
+    std.mem.writeInt(u32, header[4..8], channel_packet, .big);
+
+    sys.write_all(fd, &header) catch return;
+
+    const chunk_bytes: u32 = 4096;
+    const zeros: [chunk_bytes]u8 = @splat(0);
+    const chunks = @divCeil(length, chunk_bytes);
+    var chunk_index: u32 = 0;
+
+    while (chunk_index < chunks) : (chunk_index += 1) {
+        const size = @min(chunk_bytes, length - chunk_index * chunk_bytes);
+
+        sys.write_all(fd, zeros[0..size]) catch return;
+    }
+
+    var tail: [descriptor_bytes]u8 = undefined;
+
+    descriptor_encode(&tail, .{ .channel = channel_packet, .length = 5 });
+
+    sys.write_all(fd, &tail) catch return;
+    sys.write_all(fd, &.{ 'L', 0, 0, 0, 7 }) catch return;
+}
+
+test "an oversize frame is discarded whole and the frame after it still arrives" {
+    var descriptors: [2]sys.Fd = undefined;
+
+    try testing.expect(sys.ok(std.os.linux.pipe2(&descriptors, .{ .CLOEXEC = true })));
+
+    const length = packet_bytes_max + 100;
+
+    const writer = std.Thread.spawn(.{}, frames_write, .{ descriptors[1], length }) catch |err| {
+        sys.close(descriptors[0]);
+        sys.close(descriptors[1]);
+
+        return err;
+    };
+
+    defer writer.join();
+    defer sys.close(descriptors[0]);
+
+    const connection = try testing.allocator.create(Connection);
+    defer testing.allocator.destroy(connection);
+
+    connection.init();
+    connection.socket = descriptors[0];
+
+    try testing.expectError(Error.Exhausted, connection.receive_frame());
+
+    const frame = try connection.receive_frame();
+
+    try testing.expectEqual(channel_packet, frame.channel);
+    try testing.expectEqualSlices(u8, &.{ 'L', 0, 0, 0, 7 }, frame.body);
+    try testing.expect(connection.is_open());
+}
+
+test "a frame beyond the protocol bound closes the connection" {
+    var descriptors: [2]sys.Fd = undefined;
+
+    try testing.expect(sys.ok(std.os.linux.pipe2(&descriptors, .{ .CLOEXEC = true })));
+
+    defer sys.close(descriptors[1]);
+
+    var header: [descriptor_bytes]u8 = @splat(0);
+
+    std.mem.writeInt(u32, header[0..4], frame_bytes_max + 1, .big);
+    std.mem.writeInt(u32, header[4..8], channel_packet, .big);
+
+    try sys.write_all(descriptors[1], &header);
+
+    const connection = try testing.allocator.create(Connection);
+    defer testing.allocator.destroy(connection);
+
+    connection.init();
+    connection.socket = descriptors[0];
+
+    try testing.expectError(Error.Protocol, connection.receive_frame());
+    try testing.expect(!connection.is_open());
+}
+
+test "the wire states are the values in the protocol definition" {
+    try testing.expectEqual(@as(u32, 0), state_running);
+    try testing.expectEqual(@as(u32, 1), state_idle);
+    try testing.expectEqual(@as(u32, 2), state_suspended);
 }

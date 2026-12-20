@@ -17,6 +17,7 @@ const EndpointVolume = mmdevice.IAudioEndpointVolume;
 const Listener = interface.Listener;
 const PlatformError = interface.PlatformError;
 const RequestError = device_module.RequestError;
+const VolumeLevel = interface.VolumeLevel;
 
 apartment: com.Apartment,
 endpoint_victim: u32,
@@ -36,9 +37,14 @@ const Endpoint = struct {
 };
 
 pub const Options = struct {};
+pub const capabilities: interface.Capabilities = .{
+    .modules = false,
+    .states = false,
+    .streams = false,
+};
 pub const endpoint_count_max: u32 = device_module.count_max;
 const attempt_count_max: u32 = 2;
-const endpoint_scan_max: u32 = device_module.count_max * 4;
+const endpoint_scan_max = mmdevice.endpoint_scan_max;
 
 comptime {
     assert(endpoint_count_max > 0);
@@ -243,7 +249,7 @@ pub fn control_get_volume(
 pub fn control_set_volume(
     windows: *Windows,
     id: *const Device.Id,
-    level: f32,
+    level: VolumeLevel,
 ) (PlatformError || RequestError)!void {
     const wanted = interface.clamp_volume(level);
     return windows.endpoint_call(void, f32, id, wanted, level_write);

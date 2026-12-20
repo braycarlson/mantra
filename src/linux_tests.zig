@@ -18,6 +18,9 @@ test {
     _ = @import("platform/linux.zig");
     _ = @import("platform/linux/events.zig");
     _ = @import("platform/linux/pulse.zig");
+    _ = @import("platform/linux/pulse_fuzz.zig");
+    _ = @import("platform/linux/streams.zig");
+    _ = @import("platform/linux/streams_fuzz.zig");
     _ = @import("platform/linux/sync.zig");
     _ = @import("platform/linux/sys.zig");
     _ = @import("platform/linux/tag.zig");

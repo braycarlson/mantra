@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const Fuzzers = .{
+    .pulse = @import("platform/linux/pulse_fuzz.zig"),
+    .streams = @import("platform/linux/streams_fuzz.zig"),
     .tag = @import("platform/linux/tag_fuzz.zig"),
 };
 

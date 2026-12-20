@@ -2,14 +2,19 @@ const std = @import("std");
 
 const device_module = @import("device.zig");
 const platform = @import("platform.zig");
+const stream_module = @import("stream.zig");
 
 const assert = std.debug.assert;
 
 const CapacityError = device_module.CapacityError;
+const Descriptor = platform.Descriptor;
 const Device = device_module.Device;
 const Direction = device_module.Direction;
+const Module = stream_module.Module;
 const PlatformError = platform.PlatformError;
 const RequestError = device_module.RequestError;
+const Stream = stream_module.Stream;
+const VolumeLevel = platform.VolumeLevel;
 
 pub fn MixerType(comptime Platform: type) type {
     return struct {
@@ -17,6 +22,7 @@ pub fn MixerType(comptime Platform: type) type {
 
         const Mixer = @This();
         pub const Options = Platform.Options;
+        pub const capabilities: platform.Capabilities = Platform.capabilities;
 
         pub fn init(mixer: *Mixer, options: Options) PlatformError!void {
             comptime assert(@sizeOf(@TypeOf(options)) <= 16);
@@ -69,6 +75,21 @@ pub fn MixerType(comptime Platform: type) type {
             try mixer.platform.devices_set_default(id);
         }
 
+        pub fn get_state(
+            mixer: *Mixer,
+            id: *const Device.Id,
+        ) (PlatformError || RequestError)!Device.State {
+            comptime assert(capabilities.states);
+
+            assert(id.is_valid());
+
+            const result = try mixer.platform.control_get_state(id);
+
+            assert(result.is_valid());
+
+            return result;
+        }
+
         pub fn get_volume(mixer: *Mixer, id: *const Device.Id) (PlatformError || RequestError)!f32 {
             assert(id.is_valid());
 
@@ -95,7 +116,7 @@ pub fn MixerType(comptime Platform: type) type {
         pub fn set_volume(
             mixer: *Mixer,
             id: *const Device.Id,
-            level: f32,
+            level: VolumeLevel,
         ) (PlatformError || RequestError)!void {
             assert(id.is_valid());
 
@@ -131,6 +152,119 @@ pub fn MixerType(comptime Platform: type) type {
 
         pub fn is_subscribed(mixer: *Mixer) bool {
             return mixer.platform.events_is_subscribed();
+        }
+
+        pub fn load_module(
+            mixer: *Mixer,
+            name: []const u8,
+            arguments: []const u8,
+        ) (PlatformError || RequestError)!Module {
+            comptime assert(capabilities.modules);
+
+            assert(name.len > 0);
+            assert(std.mem.findScalar(u8, name, '/') == null);
+            assert(std.mem.findScalar(u8, arguments, 0) == null);
+
+            return try mixer.platform.modules_load(name, arguments);
+        }
+
+        pub fn get_owner(
+            mixer: *Mixer,
+            id: *const Device.Id,
+        ) (PlatformError || RequestError)!stream_module.Owner {
+            comptime assert(capabilities.modules);
+
+            assert(id.is_valid());
+
+            const result = try mixer.platform.modules_owner(id);
+
+            switch (result) {
+                .module => |module| assert(@backingInt(module) != std.math.maxInt(u32)),
+                .none => {},
+            }
+
+            return result;
+        }
+
+        pub fn unload_module(mixer: *Mixer, module: Module) (PlatformError || RequestError)!void {
+            comptime assert(capabilities.modules);
+
+            assert(@backingInt(module) != std.math.maxInt(u32));
+
+            try mixer.platform.modules_unload(module);
+        }
+
+        pub fn open_stream(
+            mixer: *Mixer,
+            options: *const Stream.Options,
+        ) (CapacityError || PlatformError || RequestError)!Stream.Handle {
+            comptime assert(capabilities.streams);
+
+            assert(options.is_valid());
+
+            const result = try mixer.platform.streams_open(options);
+
+            assert(@backingInt(result) < stream_module.count_max);
+
+            return result;
+        }
+
+        pub fn close_stream(mixer: *Mixer, handle: Stream.Handle) PlatformError!void {
+            comptime assert(capabilities.streams);
+
+            assert(@backingInt(handle) < stream_module.count_max);
+
+            try mixer.platform.streams_close(handle);
+        }
+
+        pub fn pump_streams(mixer: *Mixer) PlatformError!void {
+            comptime assert(capabilities.streams);
+
+            try mixer.platform.streams_pump();
+        }
+
+        pub fn read_stream(mixer: *Mixer, handle: Stream.Handle, samples: []f32) u32 {
+            comptime assert(capabilities.streams);
+
+            assert(@backingInt(handle) < stream_module.count_max);
+            assert(samples.len <= std.math.maxInt(u32));
+
+            const result = mixer.platform.streams_read(handle, samples);
+
+            assert(result <= samples.len);
+
+            return result;
+        }
+
+        pub fn write_stream(
+            mixer: *Mixer,
+            handle: Stream.Handle,
+            samples: []const f32,
+        ) PlatformError!u32 {
+            comptime assert(capabilities.streams);
+
+            assert(@backingInt(handle) < stream_module.count_max);
+            assert(samples.len <= std.math.maxInt(u32));
+
+            const result = try mixer.platform.streams_write(handle, samples);
+
+            assert(result <= samples.len);
+
+            return result;
+        }
+
+        pub fn get_stream_status(mixer: *Mixer, handle: Stream.Handle) Stream.Status {
+            comptime assert(capabilities.streams);
+
+            assert(@backingInt(handle) < stream_module.count_max);
+
+            return mixer.platform.streams_status(handle);
+        }
+
+        pub fn get_stream_descriptor(mixer: *Mixer) ?Descriptor {
+            comptime assert(capabilities.streams);
+
+            return mixer.platform.streams_descriptor();
         }
     };
 }
@@ -267,6 +401,30 @@ test "a direction with no default device reports the default missing" {
     mixer.platform.remove(&id);
 
     try testing.expectError(error.DefaultMissing, mixer.default(.capture));
+}
+
+test "get_state" {
+    var mixer: FakeMixer = undefined;
+
+    const id = try microphone(&mixer);
+    defer mixer.deinit();
+
+    try testing.expectEqual(Device.State.suspended, try mixer.get_state(&id));
+
+    const options: Stream.Options = .{
+        .channels = 1,
+        .device = id.slice(),
+        .direction = .capture,
+        .name = "Recorder",
+    };
+
+    const handle = try mixer.open_stream(&options);
+
+    try testing.expectEqual(Device.State.running, try mixer.get_state(&id));
+
+    try mixer.close_stream(handle);
+
+    try testing.expectEqual(Device.State.suspended, try mixer.get_state(&id));
 }
 
 test "get_volume" {

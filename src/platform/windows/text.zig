@@ -19,12 +19,11 @@ comptime {
 pub fn from_wide(wide: [*:0]const u16, buffer: []u8) Error![]const u8 {
     assert(buffer.len > 0);
 
-    const source = std.mem.span(wide);
-
-    if (source.len == 0) {
+    if (wide[0] == 0) {
         return Error.Empty;
     }
 
+    const source = std.mem.span(wide);
     const needed = std.unicode.calcWtf8Len(source);
 
     if (needed > buffer.len) {
